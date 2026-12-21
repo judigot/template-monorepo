@@ -17,15 +17,15 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.2'
+          bun-version: '1.5.0'
 
       - name: Cache Bun downloads
         uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-cache-${{ runner.os }}-bun1.4.2-${{ hashFiles('bun.lock', 'turbo.json') }}
+          key: bun-cache-${{ runner.os }}-bun1.5.0-${{ hashFiles('bun.lock', 'turbo.json') }}
           restore-keys: |
-            bun-cache-${{ runner.os }}-bun1.4.2-
+            bun-cache-${{ runner.os }}-bun1.5.0-
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -55,7 +55,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.2'
+          bun-version: '1.5.0'
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -78,7 +78,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.2'
+          bun-version: '1.5.0'
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -105,6 +105,27 @@ jobs:
           node -e "const fs = require('node:fs'); const body = JSON.parse(fs.readFileSync('/tmp/health.json', 'utf8')); if (body.status !== 'healthy') { throw new Error('Unexpected health: ' + JSON.stringify(body)); }"
           kill "$SERVER_PID"
 
+      - name: Verify the generated Vercel handler on Node.js
+        working-directory: apps/api
+        run: |
+          bun run build
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import handler from './api/index.js';
+
+          for (const [path, expected] of [
+            ['/api/hello', { message: 'Hello, world!' }],
+            ['/api/health', { status: 'healthy' }],
+          ]) {
+            const response = await handler.fetch(new Request(`http://localhost${path}`));
+            assert.equal(response.status, 200, path);
+            const body = await response.json();
+            for (const [key, value] of Object.entries(expected)) {
+              assert.equal(body[key], value, path);
+            }
+          }
+          JS
+
   api-bun-runtime:
     name: API on Bun
     runs-on: ubuntu-latest
@@ -116,7 +137,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.2'
+          bun-version: '1.5.0'
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -138,3 +159,26 @@ jobs:
           bun -e "const body = await Bun.file('/tmp/hello.json').json(); if (body.message !== 'Hello, world!') throw new Error('Unexpected response: ' + JSON.stringify(body));"
           curl -fsS http://127.0.0.1:3000/api/health > /tmp/health.json
           bun -e "const body = await Bun.file('/tmp/health.json').json(); if (body.status !== 'healthy') throw new Error('Unexpected health: ' + JSON.stringify(body));"
+
+  api-container:
+    name: API in the production container
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build and verify the API image
+        run: |
+          docker build --tag template-monorepo-api:ci .
+          image_bun_version=$(docker run --rm template-monorepo-api:ci bun --version)
+          expected_bun_version=$(sed -n 's/.*"packageManager": "bun@\([^"]*\)".*/\1/p' package.json)
+          test -n "$expected_bun_version"
+          test "$image_bun_version" = "$expected_bun_version"
+
+          container_id=$(docker run --detach --publish 127.0.0.1:3000:3000 template-monorepo-api:ci)
+          trap 'docker logs "$container_id"; docker rm -f "$container_id" >/dev/null' EXIT
+          curl --fail --silent --show-error --retry 15 --retry-delay 1 --retry-connrefused \
+            http://127.0.0.1:3000/api/hello | jq --exit-status '.message == "Hello, world!"'
+          curl --fail --silent --show-error http://127.0.0.1:3000/api/health \
+            | jq --exit-status '.status == "healthy"'
